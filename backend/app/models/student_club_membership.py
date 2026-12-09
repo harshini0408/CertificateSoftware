@@ -26,6 +26,10 @@ class StudentClubMembership(Document):
     reviewed_by: Optional[str] = None     # coordinator user id
     review_note: Optional[str] = None
     office_bearer_role: Optional[str] = None  # e.g., "President", "Vice President", "Secretary", "Joint Secretary", "Treasurer"
+    club_member_certificate_issued: bool = False
+    club_member_certificate_issuing: bool = False
+    club_member_certificate_number: Optional[str] = None
+    club_member_certificate_issued_at: Optional[datetime] = None
 
     class Settings:
         name = "student_club_memberships"

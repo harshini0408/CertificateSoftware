@@ -382,6 +382,36 @@ export function useClubActiveMembers() {
   })
 }
 
+export function useIssueClubMemberCertificate() {
+  const qc = useQueryClient()
+  const addToast = useToastStore((s) => s.addToast)
+
+  return useMutation({
+    mutationFn: async (membershipId) => {
+      const { data } = await axiosInstance.post(
+        `/coordinator/active-members/${membershipId}/issue-certificate`,
+      )
+      return data
+    },
+    onSuccess: (data) => {
+      qc.invalidateQueries({ queryKey: ['coordinator', 'active-members'] })
+      addToast({
+        type: 'success',
+        message: data.already_issued
+          ? 'This certificate has already been issued.'
+          : `Certificate emailed; ${data.points_awarded} credit point(s) awarded.`,
+      })
+    },
+    onError: (err) => {
+      qc.invalidateQueries({ queryKey: ['coordinator', 'active-members'] })
+      addToast({
+        type: 'error',
+        message: err?.response?.data?.detail || 'Failed to issue club-member certificate.',
+      })
+    },
+  })
+}
+
 // ── useBulkApproveMemberships (coordinator) ──────────────────────────────────
 /**
  * POST /coordinator/memberships/bulk-approve

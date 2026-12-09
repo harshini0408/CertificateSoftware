@@ -4,10 +4,10 @@ Attendance router — QR-based event attendance for students.
 Club flow:
   POST /clubs/{club_id}/events/{event_id}/generate-qr
   → Returns a signed JSON payload string the frontend encodes into a QR image.
-  → The nonce is stored server-side for 20 s (hard TTL = 25 s for clock skew).
+  → The nonce is stored in shared server storage for 45 s (hard TTL = 50 s for clock skew).
 
 Student flow:
-  POST /student/events/{event_id}/validate-qr   → validates QR scanner scan (must be < 20s), generates secure session token
+  POST /student/events/{event_id}/validate-qr   → validates QR scanner scan (must be < 45s), generates secure session token
   GET /student/events/{event_id}/attendance/{token} → fetches event details if token is valid (no timer)
   POST /student/events/{event_id}/attendance/{token}/submit → commits attendance and feedback, marks token as used (no timer)
 """
@@ -24,38 +24,28 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 
 from ..core.dependencies import get_current_user, require_event_access
+from ..database import get_database
 from ..models.user import User, UserRole
 from ..models.event import Event
 from ..models.event_registration import EventRegistration
 from ..models.attendance import Attendance
 from ..models.attendance_session import AttendanceSession
 
-# ── In-memory nonce store ────────────────────────────────────────────────────
+# ── Shared nonce store ──────────────────────────────────────────────────────
+QR_VALIDITY_SECONDS = 45          # Must-scan-within window is 45 seconds
+NONCE_TTL_SECONDS   = 50          # Hard backend clean limit
 _NONCE_LOCK = threading.Lock()
 _ACTIVE_NONCES: dict[str, float] = {}
 
-QR_VALIDITY_SECONDS = 45          # Must-scan-within window is 45 seconds
-NONCE_TTL_SECONDS   = 50          # Hard backend clean limit
-
-
-def _cleanup_expired_nonces() -> None:
-    cutoff = time.time() - NONCE_TTL_SECONDS
-    with _NONCE_LOCK:
-        expired = [n for n, ts in _ACTIVE_NONCES.items() if ts < cutoff]
-        for n in expired:
-            del _ACTIVE_NONCES[n]
-
 
 def _store_nonce(nonce: str, issued_at: float) -> None:
-    _cleanup_expired_nonces()
+    """Keep the legacy nonce helper available to the professional-society router."""
+    cutoff = time.time() - NONCE_TTL_SECONDS
     with _NONCE_LOCK:
+        expired = [key for key, timestamp in _ACTIVE_NONCES.items() if timestamp < cutoff]
+        for key in expired:
+            del _ACTIVE_NONCES[key]
         _ACTIVE_NONCES[nonce] = issued_at
-
-
-def _consume_nonce(nonce: str) -> Optional[float]:
-    _cleanup_expired_nonces()
-    with _NONCE_LOCK:
-        return _ACTIVE_NONCES.pop(nonce, None)
 
 
 # ── Schemas ──────────────────────────────────────────────────────────────────
@@ -178,7 +168,15 @@ async def generate_attendance_qr(
     nonce = str(uuid.uuid4())
     issued_at = time.time()
 
-    _store_nonce(nonce, issued_at)
+    db = get_database()
+    await db["attendance_qr_nonces"].delete_many({"expires_at": {"$lte": issued_at}})
+    await db["attendance_qr_nonces"].insert_one({
+        "_id": nonce,
+        "issued_at": issued_at,
+        "expires_at": issued_at + NONCE_TTL_SECONDS,
+        "event_id": str(event_id),
+        "club_id": str(club_id),
+    })
 
     payload_dict = {
         "event_id": str(event_id),
@@ -216,12 +214,17 @@ async def validate_attendance_qr(
     _check_not_expired(float(data["issued_at"]))
 
     # 3. Consume nonce on the server (ensuring one-time scanning per generation)
-    stored_ts = _consume_nonce(data["nonce"])
-    if stored_ts is None:
+    db = get_database()
+    nonce_record = await db["attendance_qr_nonces"].find_one_and_delete({
+        "_id": data["nonce"],
+        "event_id": str(event_id),
+        "expires_at": {"$gt": time.time()},
+    })
+    if nonce_record is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "QR code has already been scanned or expired.")
 
     # 4. Expiry check using server-stored time
-    if time.time() - stored_ts > QR_VALIDITY_SECONDS:
+    if time.time() - nonce_record["issued_at"] > QR_VALIDITY_SECONDS:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "QR code has expired.")
 
     # 5. Registration validation

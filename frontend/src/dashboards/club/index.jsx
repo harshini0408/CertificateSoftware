@@ -24,6 +24,7 @@ import {
   useAddOfficeBearerPosition,
   useDeleteOfficeBearerPosition,
   useClubActiveMembers,
+  useIssueClubMemberCertificate,
   useBulkApproveMemberships,
   useRemoveClubMember,
   useDeleteMembershipRequest,
@@ -1138,6 +1139,7 @@ function MembersTab() {
 // ═══════════════════════════════════════════════════════════════════════════════
 function ActiveMembersTab() {
   const { data, isLoading } = useClubActiveMembers()
+  const issueCertificate = useIssueClubMemberCertificate()
   const removeMember = useRemoveClubMember()
   const [memberToRemove, setMemberToRemove] = useState(null)
 
@@ -1188,6 +1190,29 @@ function ActiveMembersTab() {
             </div>
             <span className="text-[10px] text-gray-500 font-medium">{pct}%</span>
           </div>
+        )
+      }
+    },
+    { key: 'issue_certificate', header: 'Issue certificate', sortable: false, searchKey: false, align: 'center',
+      render: (_, row) => {
+        if (row.certificate_issued) {
+          return <span className="inline-flex rounded-full bg-green-50 px-2.5 py-1 text-xs font-semibold text-green-700 ring-1 ring-inset ring-green-600/20">Issued</span>
+        }
+
+        const eligible = row.membership_status === 'Yes' && row.events_participated >= 2
+        const isIssuing = row.certificate_issuing || (
+          issueCertificate.isPending && issueCertificate.variables === row.membership_id
+        )
+        return (
+          <button
+            type="button"
+            className="rounded-md border border-indigo-300 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition-colors hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-50"
+            onClick={() => issueCertificate.mutate(row.membership_id)}
+            disabled={!eligible || isIssuing || !row.membership_id}
+            title={eligible ? 'Issue the club-member certificate' : 'Only active members with participation in at least two club events are eligible.'}
+          >
+            {isIssuing ? 'Issuing…' : 'Issue certificate'}
+          </button>
         )
       }
     },

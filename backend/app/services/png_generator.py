@@ -208,6 +208,7 @@ async def generate_certificate_from_role_preset(
     cert_number: str = "",
     logo_path: str = None,
     sig_path: str = None,
+    role_label_override: Optional[str] = None,
 ) -> None:
     """Generate certificate from RoleTemplatePreset without FieldPosition lookup."""
     from ..models.role_template_preset import RoleTemplatePreset
@@ -240,7 +241,7 @@ async def generate_certificate_from_role_preset(
         "volunteer": "volunteered",
         "paper_presenter": "paper",
     }
-    role_label = (preset.display_label or "").strip()
+    role_label = (role_label_override or preset.display_label or "").strip()
     if not role_label:
         role_label = role_display_map.get(normalized, "")
     if role_label:

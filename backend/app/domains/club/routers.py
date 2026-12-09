@@ -1,4 +1,5 @@
 import hashlib
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import List
@@ -7,21 +8,31 @@ from beanie import PydanticObjectId
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, status, File, UploadFile
 from ...core.dependencies import get_current_user, require_club_access, require_role
+from ...config import get_settings
 from ...models.user import User, UserRole
 from ...models.club import Club
 from ...models.event import Event, event_activity_type
-from ...models.certificate import Certificate, CertStatus
+from ...models.certificate import Certificate, CertSnapshot, CertStatus
 from ...models.participant import Participant
 from ...schemas.club import ClubResponse
 from ...schemas.user import UserResponse
 from ...models.student_club_membership import StudentClubMembership, MembershipStatus
 from ...models.credit_rule import CreditRule
+from ...models.student_credit import StudentCredit
+from ...models.role_template_preset import RoleTemplatePreset
 from ...schemas.credit import CreditRuleResponse
+from ...services.cert_number import generate_cert_number
+from ...services.credit_service import _resolve_credit_rule, award_credits, capped_credit_points
+from ...services.email_service import send_certificate_email
+from ...services.png_generator import generate_certificate_from_role_preset
+from ...services.semester_service import get_current_semester
 from ...services.signature_service import process_signature, save_logo
-from ...services.storage_service import storage_path_to_url, storage_url_to_path
+from ...services.storage_service import save_cert_png, storage_path_to_url, storage_url_to_path
 
 router = APIRouter(prefix="/clubs", tags=["Clubs"])
 coordinator_router = APIRouter(prefix="/coordinator", tags=["Coordinator"])
+logger = logging.getLogger(__name__)
+settings = get_settings()
 
 
 def _issued_status_candidates() -> list[str]:
@@ -906,6 +917,8 @@ async def get_active_members(
             "total_events": total_events,
             "participation_ratio": f"{events_participated}/{total_events}",
             "participation_percentage": round((events_participated / total_events * 100), 1) if total_events > 0 else 0,
+            "certificate_issued": bool(m.club_member_certificate_issued),
+            "certificate_issuing": bool(m.club_member_certificate_issuing),
         })
 
     # Then add any participants who are students but not approved members
@@ -933,6 +946,8 @@ async def get_active_members(
             "total_events": total_events,
             "participation_ratio": f"{events_participated}/{total_events}",
             "participation_percentage": round((events_participated / total_events * 100), 1) if total_events > 0 else 0,
+            "certificate_issued": False,
+            "certificate_issuing": False,
         })
 
     # Sort by participation descending, then by name
@@ -944,6 +959,233 @@ async def get_active_members(
         "total_students": len(result),
         "members": result,
     }
+
+
+@coordinator_router.post("/active-members/{membership_id}/issue-certificate")
+async def issue_club_member_certificate(
+    membership_id: PydanticObjectId,
+    current_user: User = Depends(require_role(UserRole.CLUB_COORDINATOR, UserRole.SUPER_ADMIN)),
+):
+    """Issue the club-member role certificate to an eligible approved member."""
+    club_id = current_user.club_id
+    if not club_id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No club assigned to this coordinator")
+
+    membership = await StudentClubMembership.get(membership_id)
+    if not membership or membership.club_id != club_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Active club membership not found")
+    if membership.status != MembershipStatus.APPROVED:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Only active club members can receive this certificate")
+    if membership.club_member_certificate_issued:
+        return {
+            "message": "Club-member certificate already issued",
+            "certificate_number": membership.club_member_certificate_number,
+            "points_awarded": 0,
+            "already_issued": True,
+        }
+
+    student = await User.get(membership.student_id)
+    if not student or student.role != UserRole.STUDENT:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Student account not found")
+    email = (student.email or membership.student_email or "").strip().lower()
+    if not email:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Student email address is missing")
+
+    club = await Club.get(club_id)
+    if not club:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Club not found")
+
+    semester = await get_current_semester()
+    if not semester:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Current semester is not configured")
+
+    preset = await RoleTemplatePreset.find_one({
+        "role_name": "club_member",
+        "is_active": True,
+    })
+    if not preset:
+        raise HTTPException(status.HTTP_409_CONFLICT, "The club_member certificate template is not configured")
+
+    rule = await _resolve_credit_rule("club_member")
+    if not rule or rule.points <= 0:
+        raise HTTPException(status.HTTP_409_CONFLICT, "No positive credit rule is configured for club_member")
+
+    events = await Event.find(Event.club_id == club_id).to_list()
+    event_ids = [event.id for event in events]
+    if not event_ids:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "The club has no qualifying events")
+
+    participant_docs = await Participant.find({"event_id": {"$in": event_ids}}).to_list()
+    member_emails = {
+        email.lower(),
+        (membership.student_email or "").strip().lower(),
+    }
+    member_participations = [
+        participant for participant in participant_docs
+        if participant.club_id == club_id
+        and (participant.email or "").strip().lower() in member_emails
+    ]
+    participated_event_ids = {str(participant.event_id) for participant in member_participations}
+    if len(participated_event_ids) < 2:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "The active member must participate in at least two club events to receive this certificate",
+        )
+
+    registration_number = (student.registration_number or "").strip() or None
+    credit_doc = await StudentCredit.find_one(StudentCredit.student_email == email)
+    if not credit_doc and registration_number:
+        credit_doc = await StudentCredit.find_one(
+            StudentCredit.registration_number == registration_number
+        )
+
+    certificate_number = membership.club_member_certificate_number
+    if not certificate_number:
+        certificate_number = await generate_cert_number(club.slug, datetime.utcnow().year)
+
+    existing_credit = next(
+        (entry for entry in (credit_doc.credit_history if credit_doc else [])
+         if entry.cert_number == certificate_number),
+        None,
+    )
+    points_to_award = existing_credit.points_awarded if existing_credit else await capped_credit_points(
+        credit_doc,
+        "club_member",
+        semester,
+        rule.points,
+        exclude_cert_number=certificate_number,
+    )
+    if points_to_award <= 0:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This student is not eligible for additional club_member credit points this semester",
+        )
+
+    collection = StudentClubMembership.get_motor_collection()
+    claim = await collection.update_one(
+        {
+            "_id": membership.id,
+            "club_id": club_id,
+            "status": MembershipStatus.APPROVED.value,
+            "club_member_certificate_issued": {"$ne": True},
+            "club_member_certificate_issuing": {"$ne": True},
+        },
+        {"$set": {
+            "club_member_certificate_issuing": True,
+            "club_member_certificate_number": certificate_number,
+        }},
+    )
+    if claim.modified_count != 1:
+        latest = await StudentClubMembership.get(membership_id)
+        if latest and latest.club_member_certificate_issued:
+            return {
+                "message": "Club-member certificate already issued",
+                "certificate_number": latest.club_member_certificate_number,
+                "points_awarded": 0,
+                "already_issued": True,
+            }
+        raise HTTPException(status.HTTP_409_CONFLICT, "Certificate issuance is already in progress")
+
+    temp_path = settings.storage_root / "tmp" / f"{certificate_number}.png"
+    saved_path = None
+    try:
+        temp_path.parent.mkdir(parents=True, exist_ok=True)
+        fields = {
+            "Name": student.name or membership.student_name or "",
+            "Registration Number": registration_number or "",
+            "Email": email,
+            "email": email,
+            "Role": "Active Member",
+            "Club": club.name,
+            "Club Name": club.name,
+            "Year": semester,
+        }
+
+        assets = club.assets
+        logo_path = assets.logo_path or (storage_url_to_path(assets.logo_url) if assets.logo_url else None)
+        signature_path = assets.signature_path or (
+            storage_url_to_path(assets.signature_url) if assets.signature_url else None
+        )
+        logo_path = logo_path if logo_path and Path(logo_path).is_file() else None
+        signature_path = signature_path if signature_path and Path(signature_path).is_file() else None
+
+        await generate_certificate_from_role_preset(
+            role_name="club_member",
+            participant_fields=fields,
+            output_path=str(temp_path),
+            cert_number=certificate_number,
+            logo_path=logo_path,
+            sig_path=signature_path,
+            role_label_override="Active Member",
+        )
+        png_url = save_cert_png(
+            temp_path.read_bytes(),
+            club.slug,
+            datetime.utcnow().year,
+            certificate_number,
+        )
+        saved_path = storage_url_to_path(png_url)
+
+        sent = await send_certificate_email(
+            recipient_email=email,
+            recipient_name=student.name or membership.student_name or "Student",
+            cert_number=certificate_number,
+            event_name=f"Active Member Certificate ({semester})",
+            club_name=club.name,
+            png_path=saved_path,
+        )
+        if not sent:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                "Certificate email could not be sent. Please retry.",
+            )
+
+        credit_certificate = Certificate(
+            cert_number=certificate_number,
+            participant_id=member_participations[0].id,
+            event_id=member_participations[0].event_id,
+            template_id=member_participations[0].event_id,
+            club_id=club_id,
+            snapshot=CertSnapshot(
+                name=student.name or membership.student_name or "",
+                email=email,
+                registration_number=registration_number,
+                event_name=f"Active Member Certificate ({semester})",
+                club_name=club.name,
+                cert_type="club_member",
+                issued_date=datetime.utcnow(),
+                extra_fields=fields,
+            ),
+            png_url=png_url,
+            status=CertStatus.EMAILED,
+            issued_at=datetime.utcnow(),
+        )
+        await credit_certificate.insert()
+        await award_credits(credit_certificate)
+
+        issued_at = datetime.utcnow()
+        await membership.set({
+            "club_member_certificate_issued": True,
+            "club_member_certificate_issuing": False,
+            "club_member_certificate_number": certificate_number,
+            "club_member_certificate_issued_at": issued_at,
+        })
+        return {
+            "message": "Certificate emailed and credit points awarded",
+            "certificate_number": certificate_number,
+            "points_awarded": points_to_award,
+            "already_issued": False,
+        }
+    except Exception as exc:
+        await membership.set({"club_member_certificate_issuing": False})
+        if saved_path:
+            Path(saved_path).unlink(missing_ok=True)
+        if isinstance(exc, HTTPException):
+            raise
+        logger.exception("Club member certificate issuance failed for membership %s", membership_id)
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Failed to issue club-member certificate") from exc
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 @router.get("/{club_id}/events/{event_id}/participants/export")
