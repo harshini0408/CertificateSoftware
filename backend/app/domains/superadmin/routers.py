@@ -147,6 +147,129 @@ def _tutor_classes(u: User) -> List[dict]:
     return classes
 
 
+def _class_key(department: str | None, batch: str | None, section: str | None) -> tuple[str, str, str]:
+    return tuple((value or "").strip().casefold() for value in (department, batch, section))
+
+
+async def _find_tutor_for_class(department: str | None, batch: str | None, section: str | None) -> User | None:
+    """Resolve the active class owner; latest creation breaks ties."""
+    target = _class_key(department, batch, section)
+    if not all(target):
+        return None
+    tutors = await User.find(User.role == UserRole.TUTOR, User.is_active == True).to_list()
+    matching = [
+        tutor for tutor in tutors
+        if any(
+            _class_key(c.get("department"), c.get("batch"), c.get("section")) == target
+            for c in _tutor_classes(tutor)
+        )
+    ]
+    if not matching:
+        return None
+
+    by_email = {(tutor.email or "").strip().casefold(): tutor for tutor in matching if tutor.email}
+    pattern = lambda value: {"$regex": f"^{re.escape((value or '').strip())}$", "$options": "i"}
+    class_credits = await StudentCredit.find({
+        "department": pattern(department),
+        "batch": pattern(batch),
+        "section": pattern(section),
+    }).to_list()
+    assignment_counts: dict[str, int] = {}
+    for credit in class_credits:
+        email = (credit.tutor_email or "").strip().casefold()
+        if email in by_email:
+            assignment_counts[email] = assignment_counts.get(email, 0) + 1
+    return max(
+        matching,
+        key=lambda tutor: (
+            assignment_counts.get((tutor.email or "").strip().casefold(), 0),
+            tutor.created_at or datetime.min,
+            str(tutor.id),
+        ),
+    )
+
+
+async def _link_student_to_tutor(
+    student: User,
+    tutor: User | None,
+    *,
+    update_pending_submissions: bool = True,
+    clear_if_missing: bool = False,
+) -> None:
+    """Create/update the student's tutor link while preserving the credit ledger."""
+    email = (student.email or "").strip().lower()
+    if not email:
+        return
+
+    existing = await StudentCredit.find_one({
+        "student_email": {"$regex": f"^{re.escape(email)}$", "$options": "i"}
+    })
+    if not existing:
+        await StudentCredit(
+            student_email=email,
+            tutor_email=tutor.email if tutor else None,
+            registration_number=student.registration_number or "",
+            student_name=student.name or "",
+            department=student.department,
+            batch=student.batch,
+            section=student.section,
+            total_credits=0,
+            credit_history=[],
+            last_updated=datetime.utcnow(),
+        ).insert()
+    elif tutor or clear_if_missing:
+        await existing.set({
+            "tutor_email": tutor.email if tutor else None,
+            "registration_number": student.registration_number or existing.registration_number,
+            "student_name": student.name or existing.student_name,
+            "department": student.department or existing.department,
+            "batch": student.batch or existing.batch,
+            "section": student.section or existing.section,
+            "last_updated": datetime.utcnow(),
+        })
+
+    if update_pending_submissions and (tutor or clear_if_missing):
+        await ManualCreditSubmission.find({
+            "student_email": {"$regex": f"^{re.escape(email)}$", "$options": "i"},
+            "status": ManualSubmissionStatus.PENDING,
+        }).update_many({"$set": {"tutor_email": tutor.email if tutor else ""}})
+
+
+async def _assign_class_students_to_tutor(
+    tutor: User,
+    department: str,
+    batch: str,
+    section: str,
+    *,
+    replace_existing: bool = True,
+) -> int:
+    """Assign every student in a class to this tutor, replacing earlier tutor links."""
+    target = _class_key(department, batch, section)
+    students = await User.find(User.role == UserRole.STUDENT).to_list()
+    assigned_emails = []
+    for student in students:
+        if _class_key(student.department, student.batch, student.section) != target:
+            continue
+        email = (student.email or "").strip().lower()
+        if not email:
+            continue
+        current = await StudentCredit.find_one({
+            "student_email": {"$regex": f"^{re.escape(email)}$", "$options": "i"}
+        })
+        if current and current.tutor_email and not replace_existing:
+            continue
+        await _link_student_to_tutor(student, tutor, update_pending_submissions=False)
+        assigned_emails.append(email)
+
+    if assigned_emails:
+        patterns = [re.compile(f"^{re.escape(email)}$", re.IGNORECASE) for email in assigned_emails]
+        await ManualCreditSubmission.find({
+            "student_email": {"$in": patterns},
+            "status": ManualSubmissionStatus.PENDING,
+        }).update_many({"$set": {"tutor_email": tutor.email}})
+    return len(assigned_emails)
+
+
 def _user_response(u: User) -> UserResponse:
     user_departments = getattr(u, "departments", None)
     if not user_departments and u.role == UserRole.HOD and u.department:
@@ -834,23 +957,20 @@ async def create_user(body: UserCreate, _user: User = _admin):
     )
     await new_user.insert()
 
-    # Auto-create student_credits doc for students
-    if new_user.role == UserRole.STUDENT and body.registration_number:
-        existing_credit = await StudentCredit.find_one(
-            StudentCredit.student_email == email,
+    if new_user.role == UserRole.TUTOR and new_user.is_active:
+        await _assign_class_students_to_tutor(
+            new_user,
+            new_user.department or "",
+            new_user.batch or "",
+            new_user.section or "",
         )
-        if not existing_credit:
-            await StudentCredit(
-                student_email=email,
-                registration_number=body.registration_number.strip() if body.registration_number else body.registration_number,
-                student_name=name,
-                department=department_name,
-                batch=body.batch.strip() if body.batch else body.batch,
-                section=body.section.strip() if body.section else body.section,
-                total_credits=0,
-                credit_history=[],
-                last_updated=datetime.utcnow(),
-            ).insert()
+    elif new_user.role == UserRole.STUDENT:
+        class_tutor = await _find_tutor_for_class(
+            new_user.department,
+            new_user.batch,
+            new_user.section,
+        )
+        await _link_student_to_tutor(new_user, class_tutor)
 
     return _user_response(new_user)
 
@@ -949,6 +1069,7 @@ async def bulk_import_students(
                 tutor = await _find_tutor_by_email(tutor_email)
                 if not tutor:
                     raise ValueError(f"Tutor email '{tutor_email}' not found")
+            tutor = await _find_tutor_for_class(resolved_dept, batch, section) or tutor
 
             # Uniqueness checks
             if await User.find_one(User.username == username):
@@ -979,23 +1100,7 @@ async def bulk_import_students(
             )
             await new_user.insert()
 
-            # Create StudentCredit doc
-            existing_credit = await StudentCredit.find_one(StudentCredit.student_email == email)
-            if not existing_credit:
-                await StudentCredit(
-                    student_email=email,
-                    tutor_email=(tutor.email if tutor else None),
-                    registration_number=reg_no,
-                    student_name=name,
-                    department=resolved_dept,
-                    batch=batch,
-                    section=section,
-                    total_credits=0,
-                    credit_history=[],
-                    last_updated=datetime.utcnow(),
-                ).insert()
-            elif tutor and existing_credit.tutor_email != tutor.email:
-                await existing_credit.set({"tutor_email": tutor.email, "last_updated": datetime.utcnow()})
+            await _link_student_to_tutor(new_user, tutor)
 
             created += 1
 
@@ -1129,10 +1234,16 @@ async def bulk_import_tutors(
                 first_login_completed=False,
                 is_active=True,
                 department=resolved_dept,
-                batch=batch,
-                section=section,
+                batch=batch.strip(),
+                section=section.strip().upper(),
             )
             await tutor.insert()
+            await _assign_class_students_to_tutor(
+                tutor,
+                tutor.department,
+                tutor.batch,
+                tutor.section,
+            )
             created += 1
 
         except ValueError as ve:
@@ -1659,32 +1770,13 @@ async def add_tutor_class(
     await tutor.save()
 
     if body.assign_unassigned_students:
-        students = await User.find({
-            "role": UserRole.STUDENT,
-            "department": resolved_dept,
-            "batch": batch,
-            "section": section,
-        }).to_list()
-        for st in students:
-            st_email = (st.email or "").strip().lower()
-            if not st_email:
-                continue
-            sc = await StudentCredit.find_one(StudentCredit.student_email == st_email)
-            if not sc:
-                await StudentCredit(
-                    student_email=st_email,
-                    tutor_email=tutor.email,
-                    registration_number=st.registration_number or "",
-                    student_name=st.name,
-                    department=resolved_dept,
-                    batch=batch,
-                    section=section,
-                    total_credits=0,
-                    credit_history=[],
-                    last_updated=datetime.utcnow(),
-                ).insert()
-            elif not sc.tutor_email:
-                await sc.set({"tutor_email": tutor.email, "last_updated": datetime.utcnow()})
+        await _assign_class_students_to_tutor(
+            tutor,
+            resolved_dept,
+            batch,
+            section,
+            replace_existing=False,
+        )
 
     return _user_response(tutor)
 
@@ -1809,41 +1901,9 @@ async def make_faculty_tutor(
     user.assigned_classes = assigned
     await user.save()
 
-    # Map unassigned students if requested
-    if body.assign_unassigned_students:
-        students = await User.find({
-            "role": UserRole.STUDENT,
-            "department": resolved_dept,
-            "batch": batch,
-            "section": section,
-        }).to_list()
-        now = datetime.utcnow()
-        for st in students:
-            st_email = (st.email or "").strip().lower()
-            if not st_email:
-                continue
-            sc = await StudentCredit.find_one(StudentCredit.student_email == st_email)
-            if not sc:
-                await StudentCredit(
-                    student_email=st_email,
-                    tutor_email=user.email,
-                    registration_number=st.registration_number or "",
-                    student_name=st.name,
-                    department=resolved_dept,
-                    batch=batch,
-                    section=section,
-                    total_credits=0,
-                    credit_history=[],
-                    last_updated=now,
-                ).insert()
-            elif not sc.tutor_email:
-                await sc.set({
-                    "tutor_email": user.email,
-                    "department": resolved_dept,
-                    "batch": batch,
-                    "section": section,
-                    "last_updated": now,
-                })
+    # Tutor assignment owns the class roster: transfer all matching students,
+    # including students previously linked to another tutor.
+    await _assign_class_students_to_tutor(user, resolved_dept, batch, section)
 
     return _user_response(user)
 
@@ -1896,16 +1956,6 @@ async def list_users(
     if has_students:
         tutors = await User.find(User.role == UserRole.TUTOR).to_list()
         tutor_by_email = {(t.email or "").strip().lower(): t for t in tutors if t.email}
-        tutor_by_class = {}
-        for t in tutors:
-            for c in _tutor_classes(t):
-                key = (
-                    (c.get("department") or "").strip().lower(),
-                    (c.get("batch") or "").strip().lower(),
-                    (c.get("section") or "").strip().lower(),
-                )
-                if key not in tutor_by_class:
-                    tutor_by_class[key] = t
 
         student_emails = [
             (u.email or "").strip().lower()
@@ -1934,13 +1984,6 @@ async def list_users(
             tutor = None
             if sc and sc.tutor_email:
                 tutor = tutor_by_email.get(sc.tutor_email.strip().lower())
-            if not tutor and u.department and u.batch and u.section:
-                key = (
-                    u.department.strip().lower(),
-                    u.batch.strip().lower(),
-                    u.section.strip().lower(),
-                )
-                tutor = tutor_by_class.get(key)
 
             if tutor:
                 resp.tutor_id = str(tutor.id)
@@ -2153,6 +2196,7 @@ async def update_user(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
 
     updates = body.model_dump(exclude_none=True)
+    old_class = _class_key(target.department, target.batch, target.section)
 
     if target.role == UserRole.HOD and "departments" in updates:
         requested_departments = [str(department).strip() for department in updates["departments"] if str(department).strip()]
@@ -2173,6 +2217,17 @@ async def update_user(
     if "society_id" in updates:
         updates["society_id"] = PydanticObjectId(updates["society_id"]) if updates["society_id"] else None
 
+    if target.role in {UserRole.TUTOR, UserRole.STUDENT} and "department" in updates:
+        resolved_department = await _resolve_department_name(updates["department"])
+        if not resolved_department:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Department was not found")
+        updates["department"] = resolved_department
+    if target.role in {UserRole.TUTOR, UserRole.STUDENT}:
+        if "batch" in updates:
+            updates["batch"] = updates["batch"].strip()
+        if "section" in updates:
+            updates["section"] = updates["section"].strip().upper()
+
     # Username uniqueness check
     if "username" in updates and updates["username"] != target.username:
         if await User.find_one(User.username == updates["username"]):
@@ -2185,6 +2240,22 @@ async def update_user(
 
     if updates:
         await target.set(updates)
+
+    new_class = _class_key(target.department, target.batch, target.section)
+    if target.role == UserRole.TUTOR and new_class != old_class and all(new_class):
+        await _assign_class_students_to_tutor(
+            target,
+            target.department or "",
+            target.batch or "",
+            target.section or "",
+        )
+    elif target.role == UserRole.STUDENT and new_class != old_class:
+        class_tutor = await _find_tutor_for_class(
+            target.department,
+            target.batch,
+            target.section,
+        )
+        await _link_student_to_tutor(target, class_tutor, clear_if_missing=True)
 
     return _user_response(target)
 
@@ -2237,7 +2308,8 @@ async def delete_user(user_id: PydanticObjectId, _user: User = _admin):
 
     # Detach tutor mappings when deleting a tutor account.
     if target.role == UserRole.TUTOR and user_email:
-        await StudentCredit.find(StudentCredit.tutor_email == user_email).update_many(
+        email_pattern = re.compile(f"^{re.escape(user_email)}$", re.IGNORECASE)
+        await StudentCredit.find({"tutor_email": email_pattern}).update_many(
             {
                 "$set": {
                     "tutor_email": None,
@@ -2245,6 +2317,10 @@ async def delete_user(user_id: PydanticObjectId, _user: User = _admin):
                 }
             }
         )
+        await ManualCreditSubmission.find({
+            "tutor_email": email_pattern,
+            "status": ManualSubmissionStatus.PENDING,
+        }).update_many({"$set": {"tutor_email": ""}})
 
     await target.delete()
     return {"message": "User deleted successfully"}
@@ -2281,7 +2357,8 @@ async def bulk_delete_users(payload: BulkDeleteUsersRequest, _user: User = _admi
         await ManualCreditSubmission.find({"student_email": {"$in": student_emails}}).delete()
 
     if tutor_emails:
-        await StudentCredit.find({"tutor_email": {"$in": tutor_emails}}).update_many(
+        tutor_patterns = [re.compile(f"^{re.escape(email)}$", re.IGNORECASE) for email in tutor_emails]
+        await StudentCredit.find({"tutor_email": {"$in": tutor_patterns}}).update_many(
             {
                 "$set": {
                     "tutor_email": None,
@@ -2289,6 +2366,10 @@ async def bulk_delete_users(payload: BulkDeleteUsersRequest, _user: User = _admi
                 }
             }
         )
+        await ManualCreditSubmission.find({
+            "tutor_email": {"$in": tutor_patterns},
+            "status": ManualSubmissionStatus.PENDING,
+        }).update_many({"$set": {"tutor_email": ""}})
 
     deletable_ids = [u.id for u in deletable]
     await User.find({"_id": {"$in": deletable_ids}}).delete()

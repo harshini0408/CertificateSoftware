@@ -3211,7 +3211,6 @@ function MakeFacultyTutorModal({ isOpen, onClose, faculty, departments, hods }) 
   const [department, setDepartment] = useState('')
   const [batch, setBatch] = useState('')
   const [section, setSection] = useState('')
-  const [assignUnassigned, setAssignUnassigned] = useState(true)
   const makeTutorMutation = useMakeFacultyTutor()
 
   useEffect(() => {
@@ -3220,7 +3219,6 @@ function MakeFacultyTutorModal({ isOpen, onClose, faculty, departments, hods }) 
     setDepartment(faculty.department || '')
     setBatch(faculty.batch || '')
     setSection(faculty.section || '')
-    setAssignUnassigned(true)
   }, [isOpen, faculty])
 
   const handleSubmit = (e) => {
@@ -3243,7 +3241,6 @@ function MakeFacultyTutorModal({ isOpen, onClose, faculty, departments, hods }) 
         department,
         batch: role === 'tutor' ? batch.trim() : undefined,
         section: role === 'tutor' ? section.trim().toUpperCase() : undefined,
-        assignUnassigned,
         replaceExistingHod,
       },
       {
@@ -3319,18 +3316,9 @@ function MakeFacultyTutorModal({ isOpen, onClose, faculty, departments, hods }) 
           />
         </div>}
 
-        {role === 'tutor' && <div className="flex items-center gap-2 pt-1">
-          <input
-            type="checkbox"
-            id="make-tutor-assign-unassigned"
-            checked={assignUnassigned}
-            onChange={(e) => setAssignUnassigned(e.target.checked)}
-            className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
-          />
-          <label htmlFor="make-tutor-assign-unassigned" className="text-xs text-gray-700 cursor-pointer select-none">
-            Automatically map unassigned students of this class to this tutor
-          </label>
-        </div>}
+        {role === 'tutor' && <p className="rounded-md bg-blue-50 px-3 py-2 text-xs text-blue-800">
+          All students in this class will be assigned to this tutor, replacing any existing tutor assignment. Other tutor accounts will remain active.
+        </p>}
 
         <div className="flex justify-end gap-3 border-t border-gray-100 pt-4">
           <button
